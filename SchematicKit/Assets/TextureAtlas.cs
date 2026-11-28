@@ -22,22 +22,26 @@ public sealed class TextureAtlas : IDisposable
 
     private readonly SchematicAssets _assets;
     private readonly Dictionary<string, string> _blockIcons;
+    private readonly HashSet<string> _missing;
     private readonly int _columns;
     private readonly Dictionary<string, string[]> _legacyFaces;
     private readonly Rect[] _rects;
     private readonly Dictionary<string, (int Width, int Height)> _sizes;
     private readonly Dictionary<string, int> _tiles;
+    private readonly BitmapSource?[] _tileImages;
 
     private TextureAtlas(SchematicAssets assets, BlockModelLoader models, BitmapSource image,
         Dictionary<string, int> tiles, Dictionary<string, (int Width, int Height)> sizes, Rect[] rects,
-        Dictionary<string, string> blockIcons, Dictionary<string, string[]> legacyFaces, int columns)
+        Dictionary<string, string> blockIcons, Dictionary<string, string[]> legacyFaces, int columns, HashSet<string> missing)
     {
+        _missing = missing;
         _assets = assets;
         Models = models;
         Image = image;
         _tiles = tiles;
         _sizes = sizes;
         _rects = rects;
+        _tileImages = new BitmapSource?[rects.Length];
         _blockIcons = blockIcons;
         _legacyFaces = legacyFaces;
         _columns = columns;
@@ -51,6 +55,15 @@ public sealed class TextureAtlas : IDisposable
 
     public void Dispose() => _assets.Dispose();
 
+    /// <summary>
+    ///     模组方块在原版和该实例的模组、KubeJS 资源里都找不到模型或贴图（通常是实例没装对应模组）。
+    ///     原版方块不算：方块实体渲染的告示牌、床、箱子等本来就没有贴图，仍按纯色块显示。
+    /// </summary>
+    public bool IsMissing(string blockName) => _missing.Contains(SchematicAssets.NormalizeBlockId(blockName));
+
+    /// <summary>方块所属模组的资源是否已加载（原版、该实例的模组或 KubeJS 里有这个命名空间）。</summary>
+    public bool HasMod(string blockName) => _assets.HasNamespace(SchematicAssets.SplitId(SchematicAssets.NormalizeBlockId(blockName)).Namespace);
+
     /// <summary>取某张贴图的 UV 范围与原始像素尺寸；贴图不存在时返回 0 号灰色块。</summary>
     public TextureInfo GetTexture(string texture)
     {
@@ -62,16 +75,38 @@ public sealed class TextureAtlas : IDisposable
     /// <summary>取方块列表缩略图，优先使用侧面贴图。</summary>
     public BitmapSource GetBlockIcon(string blockName)
     {
-        var key = Normalize(blockName);
+        var key = SchematicAssets.NormalizeBlockId(blockName);
         if (!_blockIcons.TryGetValue(key, out var texture) || !_tiles.TryGetValue(texture, out var tile))
             tile = 0;
         return GetTileImage(tile);
     }
 
+    internal BitmapSource GetBlockStatisticsIcon(string blockName, BlockModel? model)
+    {
+        string key = SchematicAssets.NormalizeBlockId(blockName);
+        var fallback = GetBlockIcon(key);
+        if (model is { UseFastPath: true })
+            return BlockIconProjection.Create(Texture(model.TopTexture), Texture(model.SideTexture));
+        if (model is { Quads.Count: > 0 })
+            return BlockIconProjection.Create(model.Quads, Texture);
+        if (!_legacyFaces.TryGetValue(key, out var faces))
+            return BlockIconProjection.Create(fallback, fallback);
+        var side = Texture(faces[2]);
+        var top = _tiles.TryGetValue(faces[0], out int topTile) && topTile > 0 ? GetTileImage(topTile) : side;
+        return BlockIconProjection.Create(top, side);
+
+        BitmapSource Texture(string texture) =>
+            _tiles.TryGetValue(texture, out int tile) && tile > 0 ? GetTileImage(tile) : fallback;
+    }
+
+    // Model UVs use a 0–16 grid even for high-resolution images.
+    internal static Point NormalizeModelUv(Point uv) => new(Normalize(uv.X), Normalize(uv.Y));
+    private static double Normalize(double value) => double.IsFinite(value) ? Math.Clamp(value / 16, 0, 1) : 0;
+
     /// <summary>退回内置近似形状时使用的顶 / 底 / 侧三张贴图。</summary>
     public string[] GetLegacyFaces(string blockName)
     {
-        var key = Normalize(blockName);
+        var key = SchematicAssets.NormalizeBlockId(blockName);
         if (_legacyFaces.TryGetValue(key, out var faces)) return faces;
         return ["", "", ""];
     }
@@ -80,17 +115,29 @@ public sealed class TextureAtlas : IDisposable
     public BitmapSource GetTileImage(int tile)
     {
         tile = Math.Clamp(tile, 0, _rects.Length - 1);
+        if (Volatile.Read(ref _tileImages[tile]) is { } cached) return cached;
         var column = tile % _columns;
         var row = tile / _columns;
         var cropped = new CroppedBitmap(Image, new Int32Rect(column * TileSize, row * TileSize, TileSize, TileSize));
         cropped.Freeze();
-        return cropped;
+        return Interlocked.CompareExchange(ref _tileImages[tile], cropped, null) ?? cropped;
     }
 
     /// <summary>构建贴图集；可在后台线程调用，返回的位图已冻结。</summary>
-    public static TextureAtlas Build(IEnumerable<string> blockNames, string? jarPath)
+    public static TextureAtlas Build(IEnumerable<string> blockNames, string? jarPath, CancellationToken token = default)
+        => Build(blockNames, jarPath, null, token);
+
+    internal static TextureAtlas Build(IEnumerable<string> blockNames, string? jarPath, string? modsDirectory, CancellationToken token)
     {
-        var assets = new SchematicAssets(jarPath);
+        var assets = new SchematicAssets(jarPath, modsDirectory, token);
+        try { return Build(blockNames, assets, token); }
+        catch { assets.Dispose(); throw; }
+    }
+
+    internal string GetBlockName(string id, string? jarPath) => BlockNames.Get(id, jarPath, _assets);
+
+    private static TextureAtlas Build(IEnumerable<string> blockNames, SchematicAssets assets, CancellationToken token)
+    {
         var models = new BlockModelLoader(assets);
 
         var blockIcons = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
@@ -98,6 +145,7 @@ public sealed class TextureAtlas : IDisposable
         var tilePixels = new List<byte[]>();
         var sizes = new Dictionary<string, (int Width, int Height)>(StringComparer.Ordinal);
         var tiles = new Dictionary<string, int>(StringComparer.Ordinal);
+        var missing = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
         // 0 号贴图留给无法识别的方块
         tilePixels.Add(ColorTile(128, 128, 128, 255));
@@ -108,40 +156,40 @@ public sealed class TextureAtlas : IDisposable
         {
             if (string.IsNullOrEmpty(texture)) return 0;
             if (tiles.TryGetValue(texture, out var existing)) return existing;
+            if (tilePixels.Count >= 4096) return 0;
+            token.ThrowIfCancellationRequested();
 
-            var index = tilePixels.Count;
-            var decoded = assets.TryGetTextureEntry(texture, out var entry)
+            var decoded = assets.TryGetTextureEntry(texture, out var entry) && entry.Length <= 2 * 1024 * 1024
                 ? DecodeTile(entry, TintFor(texture))
                 : null;
-            tilePixels.Add(decoded?.Pixels ?? ColorTile(128, 128, 128, 255));
-            sizes[texture] = decoded is { } value ? (value.Width, value.Height) : (16, 16);
+            if (decoded is not { } value) return tiles[texture] = 0;
+            var index = tilePixels.Count;
+            tilePixels.Add(value.Pixels);
+            sizes[texture] = (value.Width, value.Height);
             tiles[texture] = index;
             return index;
         }
 
         foreach (var rawName in blockNames)
         {
-            var name = Normalize(rawName);
+            token.ThrowIfCancellationRequested();
+            var name = SchematicAssets.NormalizeBlockId(rawName);
             if (name.Length == 0 || blockIcons.ContainsKey(name)) continue;
 
-            var textures = models.CollectTextureNames(name);
-            if (textures.Count > 0)
-            {
-                foreach (var texture in textures) AddTile(texture);
-                blockIcons[name] = PickIcon(textures);
-                continue;
-            }
+            var textures = models.CollectTextureNames(name).Where(texture => AddTile(texture) > 0).ToArray();
+            string? icon = textures.Length == 0 ? null : PickIcon(textures);
 
             // 没有原版模型（模组方块、旧版本命名等）：退回按候选贴图名找图
             var candidates = Candidates(name);
-            var side = Find(assets, candidates, ["_side", "_front", ""]);
+            var side = Find(assets, candidates, ["_side", "_front", ""]) ?? icon;
             var top = Find(assets, candidates, ["_top", ""]) ?? side;
             var bottom = Find(assets, candidates, ["_bottom", ""]) ?? side;
             if (side is null && top is null && bottom is null)
             {
+                if (textures.Length == 0 && name.Contains(':')) missing.Add(name);
                 // 连候选贴图都没有（方块实体渲染的告示牌、床、箱子等）：按方块平均色生成纯色块
                 var key = "color/" + name;
-                if (!tiles.ContainsKey(key))
+                if (!tiles.ContainsKey(key) && tilePixels.Count < 4096)
                 {
                     var color = BlockColors.Get(name);
                     tilePixels.Add(ColorTile(color.R, color.G, color.B, 255));
@@ -156,7 +204,7 @@ public sealed class TextureAtlas : IDisposable
             if (side is not null) AddTile(side);
             if (top is not null) AddTile(top);
             if (bottom is not null) AddTile(bottom);
-            blockIcons[name] = side ?? top ?? "";
+            blockIcons[name] = icon ?? side ?? top ?? "";
         }
 
         var count = tilePixels.Count;
@@ -186,7 +234,7 @@ public sealed class TextureAtlas : IDisposable
 
         var bitmap = BitmapSource.Create(width, height, 96d, 96d, PixelFormats.Bgra32, null, atlas, width * 4);
         bitmap.Freeze();
-        return new TextureAtlas(assets, models, bitmap, tiles, sizes, rects, blockIcons, legacyFaces, columns);
+        return new TextureAtlas(assets, models, bitmap, tiles, sizes, rects, blockIcons, legacyFaces, columns, missing);
     }
 
     private static string PickIcon(IReadOnlyList<string> textures)
@@ -228,19 +276,11 @@ public sealed class TextureAtlas : IDisposable
         return null;
     }
 
-    /// <summary>将方块名归一化：去掉命名空间、方块状态与空白。</summary>
-    private static string Normalize(string name)
-    {
-        var value = name.Trim();
-        if (value.StartsWith("minecraft:", StringComparison.OrdinalIgnoreCase)) value = value[10..];
-        var cut = value.IndexOfAny(['[', '{']);
-        if (cut >= 0) value = value[..cut];
-        return value.ToLowerInvariant();
-    }
-
     /// <summary>生成候选贴图名，楼梯、台阶等会顺带尝试基础材质。</summary>
     private static List<string> Candidates(string name)
     {
+        var (scope, path) = SchematicAssets.SplitId(name);
+        if (scope != "minecraft") return [SchematicAssets.WithNamespace(scope, "block/" + path), name];
         switch (name)
         {
             case "water":
@@ -289,6 +329,7 @@ public sealed class TextureAtlas : IDisposable
 
     private static Color? TintFor(string texture)
     {
+        if (texture.Contains(':')) return null;
         if (texture.StartsWith("block/grass_block_top") || texture == "block/grass_top")
             return Color.FromRgb(0x91, 0xBD, 0x59);
         if (texture.Contains("leaves") || texture is "block/vine" or "block/lily_pad")
@@ -327,15 +368,13 @@ public sealed class TextureAtlas : IDisposable
     {
         try
         {
-            using var buffer = new MemoryStream();
-            using (var source = entry.Open())
-                source.CopyTo(buffer);
-            buffer.Position = 0;
-
+            using var buffer = SchematicAssets.ReadEntry(entry, 2 * 1024 * 1024);
             var decoder = BitmapDecoder.Create(buffer,
                 BitmapCreateOptions.IgnoreColorProfile | BitmapCreateOptions.PreservePixelFormat,
-                BitmapCacheOption.OnLoad);
+                BitmapCacheOption.OnDemand);
             var frame = decoder.Frames[0];
+            if (frame.PixelWidth is <= 0 or > 8192 || frame.PixelHeight is <= 0 or > 8192 ||
+                (long)frame.PixelWidth * frame.PixelHeight > 16_000_000) return null;
             var converted = new FormatConvertedBitmap(frame, PixelFormats.Bgra32, null, 0d);
             converted.Freeze();
 

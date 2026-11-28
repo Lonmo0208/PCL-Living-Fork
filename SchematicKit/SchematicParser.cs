@@ -80,21 +80,21 @@ public static class SchematicFormats
 public static class SchematicParser
 {
     /// <summary>读取文件并提取方块列表；任何异常都会转成 <see cref="SchematicData.Error" />，不向外抛。</summary>
-    public static SchematicData Read(string path)
+    internal static SchematicData Read(NbtCompound root, SchematicFormat format, CancellationToken token)
     {
         var data = new SchematicData();
         try
         {
-            switch (SchematicFormats.GetFormat(path))
+            switch (format)
             {
                 case SchematicFormat.Litematic:
-                    ReadLitematic(path, data);
+                    ReadLitematic(root, data, token);
                     break;
                 case SchematicFormat.Sponge:
-                    ReadSchem(path, data);
+                    ReadSchem(root, data, token);
                     break;
                 case SchematicFormat.Structure:
-                    ReadStructure(path, data);
+                    ReadStructure(root, data, token);
                     break;
                 case SchematicFormat.Mcedit:
                     data.Error = "MCEdit/WorldEdit 旧版 schematic 暂不支持预览";
@@ -113,27 +113,18 @@ public static class SchematicParser
                 data.Length = maxZ - minZ + 1;
             }
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is not OperationCanceledException)
         {
+            data.Blocks.Clear();
             data.Error = ex.Message;
-            SchematicOptions.Log(ex, $"读取投影失败（{path}）");
+            SchematicOptions.Log(ex, "解析投影方块失败");
         }
 
         return data;
     }
 
-    private static NbtCompound? LoadRoot(string path)
+    private static void ReadStructure(NbtCompound root, SchematicData data, CancellationToken token)
     {
-        using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
-        var nbt = new NbtFile();
-        nbt.LoadFromStream(stream, NbtCompression.AutoDetect);
-        return nbt.RootTag as NbtCompound;
-    }
-
-    private static void ReadStructure(string path, SchematicData data)
-    {
-        var root = LoadRoot(path);
-        if (root is null) return;
 
         var size = root.Get<NbtList>("size");
         if (size is null || size.Count < 3) return;
@@ -151,6 +142,7 @@ public static class SchematicParser
 
         foreach (var tag in blocks)
         {
+            token.ThrowIfCancellationRequested();
             if (tag is not NbtCompound block) continue;
             var pos = block.Get<NbtList>("pos");
             var state = block.Get<NbtInt>("state");
@@ -162,69 +154,44 @@ public static class SchematicParser
             var stateIndex = state.Value;
             if (stateIndex < 0 || stateIndex >= states.Length) continue;
 
-            if (IsSolid(states[stateIndex].Name))
-                data.Blocks.Add(new SchematicBlock(x, y, z, states[stateIndex].Name, states[stateIndex].Properties));
+            AddBlock(data, x, y, z, states[stateIndex]);
         }
     }
 
-    private static void ReadSchem(string path, SchematicData data)
+    private static void ReadSchem(NbtCompound root, SchematicData data, CancellationToken token)
     {
-        var root = LoadRoot(path);
-        if (root is null) return;
+        root = root.Get<NbtCompound>("Schematic") ?? root;
+        data.Width = root.Get<NbtShort>("Width")?.Value ?? 0;
+        data.Height = root.Get<NbtShort>("Height")?.Value ?? 0;
+        data.Length = root.Get<NbtShort>("Length")?.Value ?? 0;
+        int volume = Volume(data.Width, data.Height, data.Length);
+        var blocks = root.Get<NbtCompound>("Blocks");
+        var palette = (blocks ?? root).Get<NbtCompound>("Palette");
+        var bytes = (blocks?.Get<NbtByteArray>("Data") ?? root.Get<NbtByteArray>("BlockData"))?.Value;
+        if (palette is null || bytes is null) throw new InvalidDataException("投影文件缺少 Sponge 方块数据。");
 
-        var widthTag = root.Get<NbtShort>("Width");
-        var heightTag = root.Get<NbtShort>("Height");
-        var lengthTag = root.Get<NbtShort>("Length");
-        if (widthTag is null || heightTag is null || lengthTag is null) return;
-
-        data.Width = widthTag.Value;
-        data.Height = heightTag.Value;
-        data.Length = lengthTag.Value;
-
-        var palette = root.Get<NbtCompound>("Palette");
-        var blockData = root.Get<NbtByteArray>("BlockData");
-        if (palette is null || blockData is null)
-        {
-            data.Error = "Sponge v1 schematic 暂不支持预览";
-            return;
-        }
-
-        // 索引 -> 方块名与方块状态；Sponge 的调色板键名形如 minecraft:oak_stairs[facing=east,type=bottom]
-        var paletteCount = palette.Count;
-        var states = new (string Name, string? Properties)[paletteCount];
+        var states = new Dictionary<int, (string Name, string? Properties)>();
         foreach (var tag in palette)
-            if (tag is NbtInt index && index.Value >= 0 && index.Value < paletteCount)
-                states[index.Value] = SplitState(tag.Name ?? "");
-
-        var bits = Math.Max(2, (int)Math.Ceiling(Math.Log2(Math.Max(1, paletteCount))));
-        var bytes = blockData.Value;
-
-        for (var y = 0; y < data.Height; y++)
-        for (var z = 0; z < data.Length; z++)
-        for (var x = 0; x < data.Width; x++)
-        {
-            var blockIndex = (y * data.Length + z) * data.Width + x;
-            var stateIndex = ReadBits(bytes, blockIndex * bits, bits);
-            if (stateIndex < 0 || stateIndex >= paletteCount) continue;
-
-            var state = states[stateIndex];
-            if (string.IsNullOrEmpty(state.Name)) continue;
-            if (!IsSolid(state.Name)) continue;
-
-            data.Blocks.Add(new SchematicBlock(x, y, z, state.Name, state.Properties));
+            if (tag is NbtInt index && index.Value >= 0) states.Add(index.Value, SplitState(tag.Name ?? ""));
+        int offset = 0;
+        for (int index = 0; index < volume; index++) {
+            token.ThrowIfCancellationRequested();
+            if (!states.TryGetValue(ReadVarInt(bytes, ref offset), out var state))
+                throw new InvalidDataException("Sponge 方块状态索引无效。");
+            AddBlock(data, index % data.Width, index / data.Width / data.Length, index / data.Width % data.Length, state);
         }
     }
 
-    private static void ReadLitematic(string path, SchematicData data)
+    private static void ReadLitematic(NbtCompound root, SchematicData data, CancellationToken token)
     {
-        var root = LoadRoot(path);
-        if (root is null) return;
 
         var regions = root.Get<NbtCompound>("Regions");
         if (regions is null) return;
 
+        long totalVolume = 0;
         foreach (var regionTag in regions)
         {
+            token.ThrowIfCancellationRequested();
             if (regionTag is not NbtCompound region) continue;
             var sizeTag = region.Get<NbtCompound>("Size");
             var paletteTag = region.Get<NbtList>("BlockStatePalette");
@@ -232,9 +199,12 @@ public static class SchematicParser
             if (sizeTag is null || paletteTag is null || statesTag is null) continue;
 
             // Litematica 的 Size 可能带符号（部分版本用负数表示包围盒方向），取绝对值
-            var sizeX = Math.Abs(sizeTag.Get<NbtInt>("x")?.Value ?? 0);
-            var sizeY = Math.Abs(sizeTag.Get<NbtInt>("y")?.Value ?? 0);
-            var sizeZ = Math.Abs(sizeTag.Get<NbtInt>("z")?.Value ?? 0);
+            var signedX = sizeTag.Get<NbtInt>("x")?.Value ?? 0;
+            var signedY = sizeTag.Get<NbtInt>("y")?.Value ?? 0;
+            var signedZ = sizeTag.Get<NbtInt>("z")?.Value ?? 0;
+            var sizeX = Math.Abs(signedX);
+            var sizeY = Math.Abs(signedY);
+            var sizeZ = Math.Abs(signedZ);
             if (sizeX == 0 || sizeY == 0 || sizeZ == 0) continue;
 
             // 多区域原理图用 Position 作为局部坐标原点，叠加后各区域才能对齐
@@ -242,6 +212,12 @@ public static class SchematicParser
             var posX = positionTag?.Get<NbtInt>("x")?.Value ?? 0;
             var posY = positionTag?.Get<NbtInt>("y")?.Value ?? 0;
             var posZ = positionTag?.Get<NbtInt>("z")?.Value ?? 0;
+            if (signedX < 0) posX = checked(posX + signedX + 1);
+            if (signedY < 0) posY = checked(posY + signedY + 1);
+            if (signedZ < 0) posZ = checked(posZ + signedZ + 1);
+            int volume = Volume(sizeX, sizeY, sizeZ);
+            totalVolume += volume;
+            if (totalVolume > MaxVolume) throw new InvalidDataException("投影区域总体积超过预览上限。");
 
             var states = new (string Name, string? Properties)[paletteTag.Count];
             for (var i = 0; i < paletteTag.Count; i++)
@@ -249,37 +225,49 @@ public static class SchematicParser
 
             var bits = Math.Max(2, (int)Math.Ceiling(Math.Log2(Math.Max(1, paletteTag.Count))));
             var values = statesTag.Value;
+            if (values.LongLength * 64 < (long)volume * bits) throw new InvalidDataException("投影方块状态数据不完整。");
 
             for (var y = 0; y < sizeY; y++)
             for (var z = 0; z < sizeZ; z++)
             for (var x = 0; x < sizeX; x++)
             {
                 var blockIndex = (y * sizeZ + z) * sizeX + x;
+                token.ThrowIfCancellationRequested();
                 var stateIndex = ReadLongBits(values, blockIndex * bits, bits);
                 if (stateIndex < 0 || stateIndex >= states.Length) continue;
 
-                var state = states[stateIndex];
-                if (!IsSolid(state.Name)) continue;
-
-                data.Blocks.Add(new SchematicBlock(posX + x, posY + y, posZ + z, state.Name, state.Properties));
+                AddBlock(data, checked(posX + x), checked(posY + y), checked(posZ + z), states[stateIndex]);
             }
         }
     }
 
-    private static int ReadBits(byte[] data, int bitIndex, int bitCount)
-    {
-        if (bitCount <= 0 || bitCount > 32) return 0;
-        var result = 0;
-        for (var i = 0; i < bitCount; i++)
-        {
-            var globalBit = bitIndex + i;
-            var byteIndex = globalBit >> 3;
-            if (byteIndex >= data.Length) return 0;
-            var bit = (data[byteIndex] >> (globalBit & 7)) & 1;
-            result |= bit << i;
-        }
+    private const int MaxVolume = 8_000_000;
 
-        return result;
+    private static int Volume(int x, int y, int z)
+    {
+        if (x <= 0 || y <= 0 || z <= 0 || (long)x * y > MaxVolume / z)
+            throw new InvalidDataException("投影尺寸超过预览上限。");
+        return x * y * z;
+    }
+
+    private static void AddBlock(SchematicData data, int x, int y, int z, (string Name, string? Properties) state)
+    {
+        if (string.IsNullOrEmpty(state.Name) || !IsSolid(state.Name)) return;
+        if (x is < -1_000_000 or > 1_000_000 || y is < -1_000_000 or > 1_000_000 || z is < -1_000_000 or > 1_000_000 ||
+            data.Blocks.Count >= 500_000) throw new InvalidDataException("方块数量或坐标超过预览上限。");
+        data.Blocks.Add(new SchematicBlock(x, y, z, state.Name, state.Properties));
+    }
+
+    private static int ReadVarInt(byte[] data, ref int offset)
+    {
+        int value = 0;
+        for (int shift = 0; shift <= 28 && offset < data.Length; shift += 7) {
+            int next = data[offset++];
+            if (shift == 28 && next > 7) break;
+            value |= (next & 0x7f) << shift;
+            if (next < 128) return value;
+        }
+        throw new InvalidDataException("Sponge 方块数据不完整。");
     }
 
     private static int ReadLongBits(long[] data, int bitIndex, int bitCount)

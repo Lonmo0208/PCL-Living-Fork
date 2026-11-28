@@ -47,17 +47,16 @@ public sealed class SchematicMetadata
             : null;
 
     /// <summary>读取元数据；文件损坏时返回只带 Format 的空对象，不抛异常。</summary>
-    public static SchematicMetadata Read(string path)
+    internal static SchematicMetadata Read(NbtCompound root, SchematicFormat format)
     {
-        var format = SchematicFormats.GetFormat(path);
         var builder = new Builder { Format = format };
         try
         {
-            builder.Read(path, format);
+            builder.Read(root, format);
         }
         catch (Exception ex)
         {
-            SchematicOptions.Log(ex, $"读取投影元数据失败（{path}）");
+            SchematicOptions.Log(ex, "读取投影元数据失败");
         }
 
         return builder.ToMetadata();
@@ -80,21 +79,21 @@ public sealed class SchematicMetadata
         public long? CreatedTicks;
         public long? ModifiedTicks;
 
-        public void Read(string path, SchematicFormat format)
+        public void Read(NbtCompound root, SchematicFormat format)
         {
             switch (format)
             {
                 case SchematicFormat.Litematic:
-                    ReadLitematic(path);
+                    ReadLitematic(root);
                     break;
                 case SchematicFormat.Sponge:
-                    ReadSponge(path);
+                    ReadSponge(root);
                     break;
                 case SchematicFormat.Structure:
-                    ReadStructure(path);
+                    ReadStructure(root);
                     break;
                 case SchematicFormat.Mcedit:
-                    ReadMcedit(path);
+                    ReadMcedit(root);
                     break;
             }
         }
@@ -114,17 +113,8 @@ public sealed class SchematicMetadata
             };
         }
 
-        private NbtCompound LoadRoot(string path)
+        private void ReadLitematic(NbtCompound root)
         {
-            using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
-            var nbt = new NbtFile();
-            nbt.LoadFromStream(stream, NbtCompression.AutoDetect);
-            return nbt.RootTag as NbtCompound ?? new NbtCompound("");
-        }
-
-        private void ReadLitematic(string path)
-        {
-            var root = LoadRoot(path);
             Version = (int?)Number(root, "Version");
 
             var metadata = root.Get<NbtCompound>("Metadata");
@@ -149,9 +139,9 @@ public sealed class SchematicMetadata
             TotalVolume = Number(metadata, "TotalVolume");
         }
 
-        private void ReadSponge(string path)
+        private void ReadSponge(NbtCompound root)
         {
-            var root = LoadRoot(path);
+            root = root.Get<NbtCompound>("Schematic") ?? root;
             Version = (int?)Number(root, "Version");
             DataVersion = (int?)Number(root, "DataVersion");
 
@@ -168,9 +158,8 @@ public sealed class SchematicMetadata
             Author = Clean(metadata.Get<NbtString>("Author")?.Value);
         }
 
-        private void ReadStructure(string path)
+        private void ReadStructure(NbtCompound root)
         {
-            var root = LoadRoot(path);
             Author = Clean(root.Get<NbtString>("author")?.Value);
             DataVersion = (int?)Number(root, "DataVersion");
             Version = root.Get<NbtInt>("version")?.Value;
@@ -189,9 +178,8 @@ public sealed class SchematicMetadata
             if (root.Get<NbtList>("palette") is not null) RegionCount = 1;
         }
 
-        private void ReadMcedit(string path)
+        private void ReadMcedit(NbtCompound root)
         {
-            var root = LoadRoot(path);
             Width = (int?)Number(root, "Width");
             Height = (int?)Number(root, "Height");
             Length = (int?)Number(root, "Length");
@@ -244,7 +232,7 @@ public sealed class SchematicMetadata
         var lines = new List<string>();
         if (filePath is not null)
             lines.Add(string.Format(CultureInfo.CurrentCulture, strings.FileInfo, Path.GetFileName(filePath),
-                fileSize is { } size ? SchematicInfo.FormatSize(size) : "?"));
+                fileSize is { } size ? SchematicService.FormatSize(size) : "?"));
         if (Description is not null) lines.Add(strings.Description + Description);
         if (Author is not null) lines.Add(string.Format(CultureInfo.CurrentCulture, strings.Author, Author));
 

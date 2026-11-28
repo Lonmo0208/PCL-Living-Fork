@@ -1,4 +1,3 @@
-using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
@@ -9,7 +8,7 @@ using System.Windows.Threading;
 namespace SchematicKit;
 
 /// <summary>
-///     可拖动旋转、滚轮缩放的原理图 3D 预览。
+///     可拖动旋转、平移、滚轮缩放的原理图 3D 预览。
 ///     完整方块合并成单个网格并剔除被邻居挡住的内部面；
 ///     楼梯、台阶、栅栏、门等非完整方块优先按客户端 JAR 里的模型还原，缺模型时用内置近似形状。
 /// </summary>
@@ -19,45 +18,49 @@ public sealed class SchematicViewer3D : UserControl
     public const int MaxRenderBlocks = 120_000;
 
     private const double MinZoom = 0.002d;
+    private const double InitialPitch = 18d;
+    private const double InitialYaw = -35d;
 
     private readonly PerspectiveCamera _camera = new() { FieldOfView = 35d };
     private readonly DispatcherTimer _moveTimer;
-    private readonly AxisAngleRotation3D _pitch = new(new Vector3D(1d, 0d, 0d), 18d);
+    private readonly AxisAngleRotation3D _pitch = new(new Vector3D(1d, 0d, 0d), InitialPitch);
     private readonly HashSet<Key> _pressedKeys = [];
     private readonly DispatcherTimer _spinTimer;
     private readonly TextureAtlas _textures;
     private readonly Viewport3D _viewport = new();
-    private readonly Dictionary<long, Voxel> _voxels;
-    private readonly AxisAngleRotation3D _yaw = new(new Vector3D(0d, 1d, 0d), -35d);
+    private readonly Dictionary<long, Voxel> _voxels = [];
+    private readonly AxisAngleRotation3D _yaw = new(new Vector3D(0d, 1d, 0d), InitialYaw);
 
     private GeometryModel3D? _geometryModel;
-    private double _halfHeight = 1d;
     private double _halfHorizontal = 1d;
-    private Window? _hookedWindow;
-    private bool _inputHooked;
-    private IntPtr _keyboardHook;
-    private LowLevelKeyboardProc? _keyboardProc;
-    private bool _dragging;
+    private MouseButton? _dragButton;
     private Point _lastPoint;
     private Vector3D _pan;
     private TranslateTransform3D? _panTransform;
     private double _radius = 1d;
-    private bool _rebuildPending;
+    private CancellationTokenSource? _layerWork;
     private int? _visibleLayer;
     private double _zoom = 1d;
 
-    public SchematicViewer3D(SchematicData data, TextureAtlas textures)
+    // 出场动画：模型从下方升起、放大并淡入，顺带多转半圈后停在初始视角。只改变换，不重建网格。
+    private const double IntroSeconds = 0.9d;
+    private readonly bool _animate;
+    private readonly ScaleTransform3D _introScale = new(1d, 1d, 1d);
+    private readonly AxisAngleRotation3D _introSpin = new(new Vector3D(0d, 1d, 0d), 0d);
+    private readonly TranslateTransform3D _introLift = new();
+    private System.Diagnostics.Stopwatch? _introClock;
+    private bool _introRunning;
+
+    public SchematicViewer3D(TextureAtlas textures, bool animate)
     {
         _textures = textures;
-        _voxels = new Dictionary<long, Voxel>(data.Blocks.Count);
+        _animate = animate;
         _viewport.Camera = _camera;
         _viewport.ClipToBounds = true;
         // 透明背景让空白区域也能接收拖动事件
         Background = Brushes.Transparent;
         Content = _viewport;
         Cursor = Cursors.Hand;
-
-        BuildScene(data);
 
         // 自动缓慢旋转，用户开始拖动后停止，避免与手动操作抢夺视角
         _spinTimer = new DispatcherTimer(DispatcherPriority.Render) { Interval = TimeSpan.FromMilliseconds(16d) };
@@ -76,33 +79,17 @@ public sealed class SchematicViewer3D : UserControl
 
         Loaded += (_, _) =>
         {
-            _spinTimer.Start();
+            if (animate) _spinTimer.Start();
             Focus();
-            // 预览可能挂在页面覆盖层或弹窗里，焦点不一定在查看器上：
-            // 除了应用输入层，再挂一个低级键盘钩子，保证一定收得到 WASD
-            if (!_inputHooked)
-            {
-                InputManager.Current.PreProcessInput += OnPreProcessInput;
-                _inputHooked = true;
-            }
-
-            InstallKeyboardHook();
         };
         Unloaded += (_, _) =>
         {
             _spinTimer.Stop();
             _moveTimer.Stop();
-            if (_inputHooked)
-            {
-                InputManager.Current.PreProcessInput -= OnPreProcessInput;
-                _inputHooked = false;
-            }
-
-            UninstallKeyboardHook();
-            if (_hookedWindow is null) return;
-            _hookedWindow.PreviewKeyDown -= OnViewerKeyDown;
-            _hookedWindow.PreviewKeyUp -= OnViewerKeyUp;
-            _hookedWindow = null;
+            FinishIntro();
+            _layerWork?.Cancel();
+            _pressedKeys.Clear();
+            EndDrag();
         };
 
         SizeChanged += (_, _) => UpdateCamera();
@@ -114,6 +101,15 @@ public sealed class SchematicViewer3D : UserControl
 
     /// <summary>原理图最高层（Y 坐标）。</summary>
     public int MaxLayer { get; private set; }
+
+    public void ResetView()
+    {
+        BeginInteraction();
+        _yaw.Angle = InitialYaw;
+        _pitch.Angle = InitialPitch;
+        _zoom = 1d;
+        SetPan(default);
+    }
 
     /// <summary>当前显示的最高层（Y 坐标）上限；为 null 时显示全部方块。</summary>
     public int? VisibleTopLayer
@@ -131,33 +127,23 @@ public sealed class SchematicViewer3D : UserControl
     public static bool CanRender(SchematicData? data) =>
         data is { IsEmpty: false } && data.Blocks.Count <= MaxRenderBlocks;
 
-    private void BuildScene(SchematicData data)
+    public async Task InitializeAsync(SchematicData data, CancellationToken cancellationToken = default)
     {
-        // 同坐标只保留一个方块：多区域 litematic 叠加时可能出现重复
-        var minX = int.MaxValue;
-        var minY = int.MaxValue;
-        var minZ = int.MaxValue;
-        var maxX = int.MinValue;
-        var maxY = int.MinValue;
-        var maxZ = int.MinValue;
-
-        foreach (var block in data.Blocks)
-        {
-            var id = TrimId(block.Name);
-            // 优先用客户端 JAR 里的原版模型，模组方块等找不到模型时退回内置近似形状
-            var model = _textures.Models.Get(id, block.Properties);
-            var full = model?.IsFullCube ?? IsFullBlock(id, block.Properties);
-            _voxels[VoxelKey(block.X, block.Y, block.Z)] = new Voxel(block.Name, block.Properties, full,
-                full && IsOpaque(id), model);
-            minX = Math.Min(minX, block.X);
-            minY = Math.Min(minY, block.Y);
-            minZ = Math.Min(minZ, block.Z);
-            maxX = Math.Max(maxX, block.X);
-            maxY = Math.Max(maxY, block.Y);
-            maxZ = Math.Max(maxZ, block.Z);
-        }
-
-        if (_voxels.Count == 0) return;
+        if (!CanRender(data) || !data.TryGetBounds(out var minX, out var minY, out var minZ, out var maxX, out var maxY, out var maxZ)) return;
+        var mesh = await Task.Run(() => {
+            _voxels.EnsureCapacity(data.Blocks.Count);
+            foreach (var block in data.Blocks) {
+                cancellationToken.ThrowIfCancellationRequested();
+                // 没有资源的模组方块不画：灰色占位块只会误导，统计列表里会标出它们
+                if (_textures.IsMissing(block.Name)) continue;
+                var id = TrimId(block.Name);
+                var model = _textures.Models.Get(block.Name, block.Properties);
+                var full = model?.IsFullCube ?? IsFullBlock(id, block.Properties);
+                _voxels[VoxelKey(block.X, block.Y, block.Z)] = new Voxel(block.Name, block.Properties, full, full && IsOpaque(id), model);
+            }
+            return BuildMesh(null, cancellationToken);
+        }, cancellationToken);
+        cancellationToken.ThrowIfCancellationRequested();
 
         MinLayer = minY;
         MaxLayer = maxY;
@@ -169,8 +155,6 @@ public sealed class SchematicViewer3D : UserControl
         var centerY = minY + height / 2d;
         var centerZ = minZ + length / 2d;
         _radius = Math.Max(1d, 0.5d * Math.Sqrt(width * width + height * height + length * length));
-        // 取景用：水平方向绕 Y 轴旋转时轮廓半径不变，竖直方向按俯仰角投影，比外接球紧得多
-        _halfHeight = height / 2d;
         _halfHorizontal = Math.Max(0.5d, 0.5d * Math.Sqrt(width * width + length * length));
 
         var root = new Model3DGroup();
@@ -179,17 +163,19 @@ public sealed class SchematicViewer3D : UserControl
         root.Children.Add(new DirectionalLight(Color.FromRgb(130, 130, 130), new Vector3D(-0.4d, -0.9d, -0.6d)));
         root.Children.Add(new DirectionalLight(Color.FromRgb(48, 48, 48), new Vector3D(0.5d, -0.2d, 0.8d)));
 
-        // 先平移到原点，再绕原点俯仰、左右旋转，等价于围绕模型中心旋转
+        // 先转朝向，再沿屏幕横轴俯仰，避免纵向拖动把模型翻向两侧。
         var transform = new Transform3DGroup();
         transform.Children.Add(new TranslateTransform3D(-centerX, -centerY, -centerZ));
-        transform.Children.Add(new RotateTransform3D(_pitch));
-        // 平移放在旋转之后，等价于「屏幕空间」移动，WASD 方向与视角一致
+        transform.Children.Add(_introScale);
+        transform.Children.Add(new RotateTransform3D(_introSpin));
+        // Move the point we are looking at to the origin before orbiting around it.
         _panTransform = new TranslateTransform3D(_pan.X, _pan.Y, _pan.Z);
-        transform.Children.Add(new RotateTransform3D(_yaw));
         transform.Children.Add(_panTransform);
+        transform.Children.Add(new RotateTransform3D(_yaw));
+        transform.Children.Add(new RotateTransform3D(_pitch));
+        transform.Children.Add(_introLift);
 
         var scene = new Model3DGroup { Transform = transform };
-        var mesh = BuildMesh();
         if (mesh.Positions.Count > 0)
         {
             var brush = new ImageBrush(_textures.Image)
@@ -216,63 +202,116 @@ public sealed class SchematicViewer3D : UserControl
 
         root.Children.Add(scene);
         _viewport.Children.Add(new ModelVisual3D { Content = root });
+        UpdateCamera();
+        StartIntro();
     }
 
-    /// <summary>层切换时合并到下一个空闲帧重建，避免拖动滑块时每次一格都卡一下。</summary>
-    private void ScheduleRebuild()
+    private void StartIntro()
     {
-        if (_rebuildPending) return;
-        _rebuildPending = true;
-        Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(() =>
-        {
-            _rebuildPending = false;
-            if (_geometryModel is null) return;
-            _geometryModel.Geometry = BuildMesh();
-        }));
+        if (!_animate || _geometryModel is null) return;
+        _introRunning = true;
+        _introClock = null; // starts on the first frame the viewer is actually on screen
+        ApplyIntro(0d);
+        CompositionTarget.Rendering += OnIntroFrame;
     }
 
-    private MeshGeometry3D BuildMesh()
+    private void OnIntroFrame(object? sender, EventArgs e)
+    {
+        if (!_introRunning) return;
+        if (!IsLoaded || !IsVisible) return;
+        _introClock ??= System.Diagnostics.Stopwatch.StartNew();
+        double progress = _introClock.Elapsed.TotalSeconds / IntroSeconds;
+        if (progress >= 1d) { FinishIntro(); return; }
+        ApplyIntro(progress);
+    }
+
+    private void ApplyIntro(double progress)
+    {
+        double settle = 1d - Math.Pow(1d - progress, 3d); // ease-out cubic
+        // ease-out back: a slight overshoot before resting at full size
+        const double overshoot = 1.4d;
+        double back = 1d + (overshoot + 1d) * Math.Pow(progress - 1d, 3d) + overshoot * Math.Pow(progress - 1d, 2d);
+        double scale = 0.78d + 0.22d * back;
+        _introScale.ScaleX = _introScale.ScaleY = _introScale.ScaleZ = scale;
+        _introSpin.Angle = 50d * (1d - settle);
+        _introLift.OffsetY = -_radius * 0.35d * (1d - settle);
+        _viewport.Opacity = Math.Clamp(progress * 2.6d, 0d, 1d);
+    }
+
+    /// <summary>直接跳到出场动画的最终状态（用户开始操作、控件卸载或动画播完时）。</summary>
+    private void FinishIntro()
+    {
+        if (!_introRunning) return;
+        _introRunning = false;
+        CompositionTarget.Rendering -= OnIntroFrame;
+        _introClock = null;
+        _introScale.ScaleX = _introScale.ScaleY = _introScale.ScaleZ = 1d;
+        _introSpin.Angle = 0d;
+        _introLift.OffsetY = 0d;
+        _viewport.ClearValue(OpacityProperty);
+    }
+
+    private async void ScheduleRebuild()
+    {
+        if (_geometryModel is null) return;
+        _layerWork?.Cancel();
+        using var work = new CancellationTokenSource();
+        _layerWork = work;
+        int? top = _visibleLayer;
+        try {
+            await Task.Delay(65, work.Token);
+            var mesh = await Task.Run(() => BuildMesh(top, work.Token), work.Token);
+            if (!work.IsCancellationRequested) _geometryModel.Geometry = mesh;
+        } catch (OperationCanceledException) when (work.IsCancellationRequested) { }
+        catch (Exception error) { SchematicOptions.Log(error, "构建投影分层预览失败"); }
+        finally { if (ReferenceEquals(_layerWork, work)) _layerWork = null; }
+    }
+
+    private MeshGeometry3D BuildMesh(int? topLayer, CancellationToken cancellationToken)
     {
         var mesh = new MeshBuilder();
         var faceCache = new Dictionary<string, BlockFaces>(StringComparer.OrdinalIgnoreCase);
 
         foreach (var pair in _voxels)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             var (x, y, z) = UnpackVoxelKey(pair.Key);
-            if (_visibleLayer is { } top && y > top) continue;
+            if (topLayer is { } top && y > top) continue;
 
             var voxel = pair.Value;
             // 普通整格方块走快速路径：三张贴图 + 隐面剔除
             if (voxel.Model is { UseFastPath: true } cube)
             {
                 AddFullBlock(mesh, x, y, z, new BlockFaces(_textures.GetTexture(cube.TopTexture).Uv,
-                    _textures.GetTexture(cube.BottomTexture).Uv, _textures.GetTexture(cube.SideTexture).Uv));
+                    _textures.GetTexture(cube.BottomTexture).Uv, _textures.GetTexture(cube.SideTexture).Uv), topLayer);
                 continue;
             }
 
             // 非完整方块：使用原版模型解析出来的面
             if (voxel.Model is not null)
             {
-                AddModelQuads(mesh, voxel.Model, x, y, z);
+                AddModelQuads(mesh, voxel.Model, x, y, z, topLayer);
                 continue;
             }
 
             // 没有对应模型（模组方块、旧版本命名等）：用内置的近似形状兜底
             var id = TrimId(voxel.Name);
-            var faces = GetFaces(id, faceCache);
+            var faces = GetFaces(voxel.Name, faceCache);
             if (TryAddShaped(mesh, id, voxel.Properties, x, y, z, faces)) continue;
-            AddFullBlock(mesh, x, y, z, faces);
+            AddFullBlock(mesh, x, y, z, faces, topLayer);
         }
 
-        return mesh.ToMeshGeometry3D();
+        var result = mesh.ToMeshGeometry3D();
+        result.Freeze();
+        return result;
     }
 
     /// <summary>按模型面列表添加几何；带 cullface 的面在邻居是实心整格时剔除。</summary>
-    private void AddModelQuads(MeshBuilder mesh, BlockModel model, int x, int y, int z)
+    private void AddModelQuads(MeshBuilder mesh, BlockModel model, int x, int y, int z, int? topLayer)
     {
         foreach (var quad in model.Quads)
         {
-            if (quad.Cull is { } cull && IsOccluded(x, y, z, cull)) continue;
+            if (quad.Cull is { } cull && IsOccluded(x, y, z, cull, topLayer)) continue;
             var texture = _textures.GetTexture(quad.Texture);
             mesh.AddQuad(
                 new Point3D(x + quad.P0.X, y + quad.P0.Y, z + quad.P0.Z),
@@ -284,7 +323,7 @@ public sealed class SchematicViewer3D : UserControl
     }
 
     /// <summary>判断某个方向的邻居是否会把该面完全挡住。</summary>
-    private bool IsOccluded(int x, int y, int z, string cullFace)
+    private bool IsOccluded(int x, int y, int z, string cullFace, int? topLayer)
     {
         var (dx, dy, dz) = cullFace switch
         {
@@ -295,10 +334,10 @@ public sealed class SchematicViewer3D : UserControl
             "up" => (0, 1, 0),
             _ => (0, -1, 0)
         };
-        return IsVisibleOpaqueBlockAt(x + dx, y + dy, z + dz);
+        return IsVisibleOpaqueBlockAt(x + dx, y + dy, z + dz, topLayer);
     }
 
-    private void AddFullBlock(MeshBuilder mesh, int x, int y, int z, BlockFaces faces)
+    private void AddFullBlock(MeshBuilder mesh, int x, int y, int z, BlockFaces faces, int? topLayer)
     {
         var x0 = x;
         var x1 = x + 1d;
@@ -309,22 +348,22 @@ public sealed class SchematicViewer3D : UserControl
 
         // 只在邻居是完整方块时才剔除该面；台阶、楼梯等非完整方块挡不住整面
         // 分层剖开时，被剖掉的邻居不算遮挡，否则顶面会露出空洞
-        if (!IsVisibleOpaqueBlockAt(x, y, z + 1))
+        if (!IsVisibleOpaqueBlockAt(x, y, z + 1, topLayer))
             mesh.AddQuad(new Point3D(x0, y1, z1), new Point3D(x1, y1, z1),
                 new Point3D(x1, y0, z1), new Point3D(x0, y0, z1), faces.Side);
-        if (!IsVisibleOpaqueBlockAt(x, y, z - 1))
+        if (!IsVisibleOpaqueBlockAt(x, y, z - 1, topLayer))
             mesh.AddQuad(new Point3D(x1, y1, z0), new Point3D(x0, y1, z0),
                 new Point3D(x0, y0, z0), new Point3D(x1, y0, z0), faces.Side);
-        if (!IsVisibleOpaqueBlockAt(x + 1, y, z))
+        if (!IsVisibleOpaqueBlockAt(x + 1, y, z, topLayer))
             mesh.AddQuad(new Point3D(x1, y1, z1), new Point3D(x1, y1, z0),
                 new Point3D(x1, y0, z0), new Point3D(x1, y0, z1), faces.Side);
-        if (!IsVisibleOpaqueBlockAt(x - 1, y, z))
+        if (!IsVisibleOpaqueBlockAt(x - 1, y, z, topLayer))
             mesh.AddQuad(new Point3D(x0, y1, z0), new Point3D(x0, y1, z1),
                 new Point3D(x0, y0, z1), new Point3D(x0, y0, z0), faces.Side);
-        if (!IsVisibleOpaqueBlockAt(x, y + 1, z))
+        if (!IsVisibleOpaqueBlockAt(x, y + 1, z, topLayer))
             mesh.AddQuad(new Point3D(x0, y1, z0), new Point3D(x1, y1, z0),
                 new Point3D(x1, y1, z1), new Point3D(x0, y1, z1), faces.Top);
-        if (!IsVisibleOpaqueBlockAt(x, y - 1, z))
+        if (!IsVisibleOpaqueBlockAt(x, y - 1, z, topLayer))
             mesh.AddQuad(new Point3D(x0, y0, z1), new Point3D(x1, y0, z1),
                 new Point3D(x1, y0, z0), new Point3D(x0, y0, z0), faces.Bottom);
     }
@@ -652,9 +691,9 @@ public sealed class SchematicViewer3D : UserControl
     private bool HasBlock(int x, int y, int z) => _voxels.ContainsKey(VoxelKey(x, y, z));
 
     /// <summary>只有实心的整格方块才挡得住邻居的面；玻璃、树叶、水这类透明方块不算。</summary>
-    private bool IsVisibleOpaqueBlockAt(int x, int y, int z) =>
+    private bool IsVisibleOpaqueBlockAt(int x, int y, int z, int? topLayer) =>
         _voxels.TryGetValue(VoxelKey(x, y, z), out var voxel) && voxel.Opaque &&
-        (_visibleLayer is not { } top || y <= top);
+        (topLayer is not { } top || y <= top);
 
     /// <summary>常见透明方块，参与渲染但不能用来剔除邻居的面。</summary>
     private static bool IsOpaque(string id)
@@ -812,11 +851,9 @@ public sealed class SchematicViewer3D : UserControl
         // FieldOfView 是水平视角，纵向视角随控件宽高比变化
         var tanHorizontal = Math.Tan(_camera.FieldOfView * Math.PI / 360d);
         var tanVertical = tanHorizontal * ActualHeight / ActualWidth;
-        var pitch = Math.Abs(_pitch.Angle) * Math.PI / 180d;
-        // 水平方向绕 Y 轴旋转时模型轮廓半径固定；竖直方向随俯仰角变化
-        var verticalHalf = _halfHeight * Math.Cos(pitch) + _halfHorizontal * Math.Sin(pitch);
+        // 使用与角度无关的包围范围，让拖动保持用户的缩放比例。
         var distance = Math.Max(_halfHorizontal / Math.Max(0.05d, tanHorizontal),
-            verticalHalf / Math.Max(0.05d, tanVertical));
+            _radius / Math.Max(0.05d, tanVertical));
         distance = Math.Max(1d, distance * 1.08d / _zoom);
 
         _camera.Position = new Point3D(0d, 0d, distance);
@@ -827,124 +864,71 @@ public sealed class SchematicViewer3D : UserControl
         _camera.FarPlaneDistance = Math.Max(200d, distance + _radius * 6d + _pan.Length * 2d);
     }
 
-    protected override void OnMouseLeftButtonDown(MouseButtonEventArgs e)
+    private void BeginInteraction()
     {
-        base.OnMouseLeftButtonDown(e);
+        FinishIntro();
         _spinTimer.Stop();
-        _dragging = true;
+    }
+
+    protected override void OnMouseDown(MouseButtonEventArgs e)
+    {
+        base.OnMouseDown(e);
+        if (e.ChangedButton is not (MouseButton.Left or MouseButton.Right) || _dragButton.HasValue) return;
+        BeginInteraction();
+        Focus();
         _lastPoint = e.GetPosition(this);
-        CaptureMouse();
+        if (CaptureMouse())
+        {
+            _dragButton = e.ChangedButton;
+            if (_dragButton == MouseButton.Right) Cursor = Cursors.SizeAll;
+        }
         e.Handled = true;
     }
 
     protected override void OnMouseMove(MouseEventArgs e)
     {
         base.OnMouseMove(e);
-        if (!_dragging) return;
+        if (_dragButton is not { } button) return;
         var point = e.GetPosition(this);
-        _yaw.Angle += (point.X - _lastPoint.X) * 0.5d;
-        _pitch.Angle = Math.Clamp(_pitch.Angle + (point.Y - _lastPoint.Y) * 0.4d, -80d, 80d);
-        _lastPoint = point;
-        UpdateCamera();
-    }
-
-    protected override void OnMouseLeftButtonUp(MouseButtonEventArgs e)
-    {
-        base.OnMouseLeftButtonUp(e);
-        if (!_dragging) return;
-        _dragging = false;
-        ReleaseMouseCapture();
-    }
-
-    private delegate IntPtr LowLevelKeyboardProc(int nCode, IntPtr wParam, IntPtr lParam);
-
-    [DllImport("user32.dll")]
-    private static extern IntPtr SetWindowsHookEx(int idHook, LowLevelKeyboardProc lpfn, IntPtr hMod,
-        uint dwThreadId);
-
-    [DllImport("user32.dll")]
-    private static extern bool UnhookWindowsHookEx(IntPtr hhk);
-
-    [DllImport("user32.dll")]
-    private static extern IntPtr CallNextHookEx(IntPtr hhk, int nCode, IntPtr wParam, IntPtr lParam);
-
-    [DllImport("user32.dll")]
-    private static extern IntPtr GetForegroundWindow();
-
-    [DllImport("user32.dll")]
-    private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint processId);
-
-    [DllImport("kernel32.dll")]
-    private static extern uint GetCurrentProcessId();
-
-    [DllImport("user32.dll")]
-    private static extern short GetAsyncKeyState(int vKey);
-
-    private void InstallKeyboardHook()
-    {
-        if (_keyboardHook != IntPtr.Zero) return;
-        _keyboardProc = OnLowLevelKeyboard;
-        _keyboardHook = SetWindowsHookEx(13, _keyboardProc, IntPtr.Zero, 0);
-    }
-
-    private void UninstallKeyboardHook()
-    {
-        if (_keyboardHook == IntPtr.Zero) return;
-        UnhookWindowsHookEx(_keyboardHook);
-        _keyboardHook = IntPtr.Zero;
-        _keyboardProc = null;
-    }
-
-    private IntPtr OnLowLevelKeyboard(int nCode, IntPtr wParam, IntPtr lParam)
-    {
-        if (nCode >= 0 && IsLoaded && IsVisible)
+        Vector delta = point - _lastPoint;
+        if (button == MouseButton.Right) PanByPixels(delta);
+        else
         {
-            // 只有本进程的窗口在前台时才处理，避免影响其它程序输入
-            var foreground = GetForegroundWindow();
-            GetWindowThreadProcessId(foreground, out var processId);
-            if (processId == GetCurrentProcessId())
-            {
-                var message = wParam.ToInt32();
-                var virtualKey = Marshal.ReadInt32(lParam);
-                var key = virtualKey switch
-                {
-                    0x57 => Key.W,
-                    0x41 => Key.A,
-                    0x53 => Key.S,
-                    0x44 => Key.D,
-                    0x51 => Key.Q,
-                    0x45 => Key.E,
-                    0x52 => Key.R,
-                    _ => Key.None
-                };
-                if (key != Key.None)
-                {
-                    if (message is 0x0100 or 0x0104)
-                    {
-                        _pressedKeys.Add(key);
-                        _moveTimer.Start();
-                        return (IntPtr)1;
-                    }
-
-                    if (message is 0x0101 or 0x0105)
-                    {
-                        _pressedKeys.Remove(key);
-                        if (_pressedKeys.Count == 0) _moveTimer.Stop();
-                        return (IntPtr)1;
-                    }
-                }
-            }
+            _yaw.Angle += delta.X * 0.5d;
+            _pitch.Angle = Math.Clamp(_pitch.Angle + delta.Y * 0.4d, -80d, 80d);
         }
-
-        return CallNextHookEx(_keyboardHook, nCode, wParam, lParam);
+        _lastPoint = point;
+        e.Handled = true;
     }
 
-    private void OnPreProcessInput(object sender, PreProcessInputEventArgs e)
+    private void PanByPixels(Vector delta)
     {
-        if (!IsLoaded || !IsVisible) return;
-        if (e.StagingItem.Input is not KeyEventArgs key) return;
-        if (key.RoutedEvent == Keyboard.KeyDownEvent) HandleKeyDown(key.Key, key);
-        else if (key.RoutedEvent == Keyboard.KeyUpEvent) HandleKeyUp(key.Key, key);
+        if (ActualWidth <= 0d || delta.LengthSquared == 0d) return;
+        // Project pointer movement at the orbit target so drag speed follows the zoom.
+        double depth = _camera.Position.Z;
+        double unitsPerPixel = 2d * depth * Math.Tan(_camera.FieldOfView * Math.PI / 360d) / ActualWidth;
+        PanInView(new Vector3D(delta.X, -delta.Y, 0d) * unitsPerPixel);
+    }
+
+    protected override void OnMouseUp(MouseButtonEventArgs e)
+    {
+        base.OnMouseUp(e);
+        if (_dragButton != e.ChangedButton) return;
+        EndDrag();
+        e.Handled = true;
+    }
+
+    private void EndDrag()
+    {
+        _dragButton = null;
+        Cursor = Cursors.Hand;
+        if (IsMouseCaptured) ReleaseMouseCapture();
+    }
+
+    protected override void OnLostMouseCapture(MouseEventArgs e)
+    {
+        base.OnLostMouseCapture(e);
+        if (!IsMouseCaptured && _dragButton.HasValue) EndDrag();
     }
 
     private void OnViewerKeyDown(object sender, KeyEventArgs e) => HandleKeyDown(e.Key, e);
@@ -960,7 +944,14 @@ public sealed class SchematicViewer3D : UserControl
             Key.System => e.SystemKey,
             _ => rawKey
         };
+        if (key == Key.R)
+        {
+            if (!e.IsRepeat) ResetView();
+            e.Handled = true;
+            return;
+        }
         if (!TryMapKey(key, out _)) return;
+        BeginInteraction();
         _pressedKeys.Add(key);
         _moveTimer.Start();
         e.Handled = true;
@@ -979,7 +970,7 @@ public sealed class SchematicViewer3D : UserControl
         e.Handled = true;
     }
 
-    /// <summary>WASD 平移，Q/E 升降，Shift 加速，R 复位。</summary>
+    /// <summary>W/S 前后移动，A/D 横移，Q/E 升降。</summary>
     private static bool TryMapKey(Key key, out Vector3D direction)
     {
         direction = key switch
@@ -998,17 +989,6 @@ public sealed class SchematicViewer3D : UserControl
     private void ApplyMove()
     {
         if (_panTransform is null) return;
-        if (_pressedKeys.Contains(Key.R))
-        {
-            _pan = default;
-            _pressedKeys.Remove(Key.R);
-            _panTransform.OffsetX = 0d;
-            _panTransform.OffsetY = 0d;
-            _panTransform.OffsetZ = 0d;
-            UpdateCamera();
-            return;
-        }
-
         var move = new Vector3D();
         foreach (var key in _pressedKeys)
             if (TryMapKey(key, out var direction))
@@ -1016,17 +996,35 @@ public sealed class SchematicViewer3D : UserControl
         if (move == default) return;
 
         var speed = Math.Max(0.05d, _radius * 0.02d);
-        if (Keyboard.Modifiers.HasFlag(ModifierKeys.Shift) || (GetAsyncKeyState(0x10) & 0x8000) != 0) speed *= 3d;
-        _pan += move * speed;
-        _panTransform.OffsetX = _pan.X;
-        _panTransform.OffsetY = _pan.Y;
-        _panTransform.OffsetZ = _pan.Z;
+        if (Keyboard.Modifiers.HasFlag(ModifierKeys.Shift)) speed *= 3d;
+        PanInView(move * speed);
+    }
+
+    private void PanInView(Vector3D displacement)
+    {
+        // Right drag and keyboard movement still follow the screen axes at any orbit angle.
+        var inverseOrientation = Matrix3D.Identity;
+        inverseOrientation.Rotate(new Quaternion(_pitch.Axis, -_pitch.Angle));
+        inverseOrientation.Rotate(new Quaternion(_yaw.Axis, -_yaw.Angle));
+        SetPan(_pan + inverseOrientation.Transform(displacement));
+    }
+
+    private void SetPan(Vector3D pan)
+    {
+        _pan = pan;
+        if (_panTransform is { } transform)
+        {
+            transform.OffsetX = pan.X;
+            transform.OffsetY = pan.Y;
+            transform.OffsetZ = pan.Z;
+        }
         UpdateCamera();
     }
 
     protected override void OnMouseWheel(MouseWheelEventArgs e)
     {
         base.OnMouseWheel(e);
+        BeginInteraction();
         // 不做上限限制，可以一直放大到方块内部，也可以缩到很远看整体
         _zoom = Math.Max(MinZoom, _zoom * (e.Delta > 0 ? 1.15d : 1d / 1.15d));
         UpdateCamera();
@@ -1102,9 +1100,11 @@ public sealed class SchematicViewer3D : UserControl
             _indices.Add(start + 3);
             return;
 
-            Point ToAtlas(Point uv) => new(
-                texture.Uv.X + uv.X / Math.Max(1, texture.Size.Width) * texture.Uv.Width,
-                texture.Uv.Y + uv.Y / Math.Max(1, texture.Size.Height) * texture.Uv.Height);
+            Point ToAtlas(Point uv)
+            {
+                Point normalized = TextureAtlas.NormalizeModelUv(uv);
+                return new Point(texture.Uv.X + normalized.X * texture.Uv.Width, texture.Uv.Y + normalized.Y * texture.Uv.Height);
+            }
         }
 
         public MeshGeometry3D ToMeshGeometry3D()

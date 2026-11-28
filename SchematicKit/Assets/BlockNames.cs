@@ -10,17 +10,19 @@ namespace SchematicKit;
 /// </summary>
 public static class BlockNames
 {
+    private const int MaxJsonBytes = 16 * 1024 * 1024;
     private static readonly Dictionary<string, Dictionary<string, string>> Cache =
         new(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>取方块的显示名称；<paramref name="blockId" /> 可以带命名空间、状态与空白。</summary>
-    public static string Get(string blockId, string? jarPath)
+    public static string Get(string blockId, string? jarPath) => Get(blockId, jarPath, null);
+
+    internal static string Get(string blockId, string? jarPath, SchematicAssets? assets)
     {
-        var id = blockId.Trim();
-        if (id.StartsWith("minecraft:", StringComparison.OrdinalIgnoreCase)) id = id[10..];
-        var cut = id.IndexOfAny(['[', '{']);
-        if (cut >= 0) id = id[..cut];
+        var id = SchematicAssets.NormalizeBlockId(blockId);
         if (id.Length == 0) return blockId;
+        var (scope, path) = SchematicAssets.SplitId(id);
+        if (scope != "minecraft") return assets?.GetModBlockName(scope, path) is { Length: > 0 } localized ? localized : id;
 
         var map = GetLanguage(jarPath);
         foreach (var key in CandidateKeys(id))
@@ -42,6 +44,11 @@ public static class BlockNames
     }
 
     private static Dictionary<string, string> GetLanguage(string? jarPath)
+    {
+        lock (Cache) return ReadLanguageForJar(jarPath);
+    }
+
+    private static Dictionary<string, string> ReadLanguageForJar(string? jarPath)
     {
         var cacheKey = jarPath ?? "";
         if (Cache.TryGetValue(cacheKey, out var cached)) return cached;
@@ -77,7 +84,7 @@ public static class BlockNames
         var entry = "minecraft/lang/" + language + ".json";
         var hash = FindHashInIndex(assets, GetAssetIndexId(jarPath), entry);
         hash ??= FindHashInAnyIndex(assets, entry);
-        if (hash is null || hash.Length < 2) return [];
+        if (hash is not { Length: 40 } || !hash.All(Uri.IsHexDigit)) return [];
 
         var objectPath = Path.Combine(assets, "objects", hash[..2], hash);
         return File.Exists(objectPath) ? ReadLanguageFile(objectPath) : [];
@@ -108,7 +115,7 @@ public static class BlockNames
         {
             var versionJson = Path.ChangeExtension(jarPath, ".json");
             if (!File.Exists(versionJson)) return null;
-            using var document = JsonDocument.Parse(File.ReadAllBytes(versionJson));
+            using var document = ReadJsonFile(versionJson);
             var root = document.RootElement;
             if (root.TryGetProperty("assetIndex", out var assetIndex) &&
                 assetIndex.TryGetProperty("id", out var id) && id.GetString() is { Length: > 0 } value)
@@ -126,7 +133,8 @@ public static class BlockNames
 
     private static string? FindHashInIndex(string assets, string? indexId, string entry)
     {
-        if (string.IsNullOrEmpty(indexId)) return null;
+        if (string.IsNullOrEmpty(indexId) || indexId.Length > 80 ||
+            indexId.Any(character => !char.IsAsciiLetterOrDigit(character) && character is not ('.' or '-' or '_'))) return null;
         var path = Path.Combine(assets, "indexes", indexId + ".json");
         return File.Exists(path) ? FindHashInIndexFile(path, entry) : null;
     }
@@ -139,7 +147,7 @@ public static class BlockNames
             if (!Directory.Exists(directory)) return null;
             foreach (var file in Directory.GetFiles(directory, "*.json")
                          .OrderByDescending(path => Path.GetFileNameWithoutExtension(path).Length)
-                         .ThenByDescending(path => Path.GetFileNameWithoutExtension(path), StringComparer.Ordinal))
+                         .ThenByDescending(path => Path.GetFileNameWithoutExtension(path), StringComparer.Ordinal).Take(16))
             {
                 var hash = FindHashInIndexFile(file, entry);
                 if (hash is not null) return hash;
@@ -157,7 +165,7 @@ public static class BlockNames
     {
         try
         {
-            using var document = JsonDocument.Parse(File.ReadAllBytes(path));
+            using var document = ReadJsonFile(path);
             if (!document.RootElement.TryGetProperty("objects", out var objects)) return null;
             if (!objects.TryGetProperty(entry, out var item)) return null;
             if (item.TryGetProperty("hash", out var hash) && hash.GetString() is { Length: > 0 } value)
@@ -182,8 +190,8 @@ public static class BlockNames
         {
             using var jar = ZipFile.OpenRead(jarPath);
             var entry = jar.GetEntry("assets/minecraft/lang/" + language + ".json");
-            if (entry is null) return [];
-            using var stream = entry.Open();
+            if (entry is null || entry.Length > MaxJsonBytes) return [];
+            using var stream = SchematicAssets.ReadEntry(entry, MaxJsonBytes);
             using var document = JsonDocument.Parse(stream);
             return ReadLanguage(document.RootElement);
         }
@@ -198,7 +206,7 @@ public static class BlockNames
     {
         try
         {
-            using var document = JsonDocument.Parse(File.ReadAllBytes(path));
+            using var document = ReadJsonFile(path);
             return ReadLanguage(document.RootElement);
         }
         catch (Exception ex)
@@ -206,6 +214,13 @@ public static class BlockNames
             SchematicOptions.Log(ex, $"解析语言文件失败（{path}）");
             return [];
         }
+    }
+
+    private static JsonDocument ReadJsonFile(string path)
+    {
+        using var stream = File.OpenRead(path);
+        if (stream.Length > MaxJsonBytes) throw new InvalidDataException("语言资源超过读取上限。");
+        return JsonDocument.Parse(stream);
     }
 
     private static Dictionary<string, string> ReadLanguage(JsonElement root)

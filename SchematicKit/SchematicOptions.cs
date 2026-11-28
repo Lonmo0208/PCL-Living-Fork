@@ -21,20 +21,6 @@ public static class SchematicOptions
     /// </summary>
     public static string? BlockLanguage { get; set; }
 
-    /// <summary>打开外部链接；默认交给系统浏览器。</summary>
-    public static Action<string>? OpenUrl { get; set; } = url =>
-    {
-        if (string.IsNullOrWhiteSpace(url)) return;
-        Process.Start(new ProcessStartInfo(url) { UseShellExecute = true });
-    };
-
-    /// <summary>打开文件夹；默认交给资源管理器。</summary>
-    public static Action<string>? OpenFolder { get; set; } = path =>
-    {
-        if (string.IsNullOrWhiteSpace(path)) return;
-        Process.Start(new ProcessStartInfo(path) { UseShellExecute = true });
-    };
-
     /// <summary>是否把中文当作首选语言（决定方块名称与数字格式）。</summary>
     public static bool PreferChinese =>
         BlockLanguage is { Length: > 0 }

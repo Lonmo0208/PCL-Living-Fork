@@ -68,6 +68,7 @@ public sealed class BlockModelLoader
     /// <summary>按方块状态取几何；找不到对应模型时返回 null。</summary>
     public BlockModel? Get(string name, string? properties)
     {
+        name = SchematicAssets.NormalizeBlockId(name);
         var key = name + "|" + properties;
         if (_blocks.TryGetValue(key, out var cached)) return cached;
 
@@ -94,20 +95,20 @@ public sealed class BlockModelLoader
         var seen = new HashSet<string>(StringComparer.Ordinal);
         try
         {
-            var blockState = _assets.GetBlockState(StripNamespace(name));
-            if (blockState is { } root)
-                foreach (var model in EnumerateAllModels(root))
-                {
-                    var definition = LoadDefinition(model, 0);
-                    if (definition is null) continue;
-                    foreach (var element in definition.Elements)
-                    foreach (var face in element.Faces)
-                    {
-                        var texture = ResolveTextureReference(face.Texture, definition.Textures);
-                        if (texture is null || !seen.Add(texture)) continue;
-                        result.Add(texture);
-                    }
-                }
+            var blockState = _assets.GetBlockState(name);
+            var models = blockState is { } root ? EnumerateAllModels(root) : new[] { DefaultModel(name) };
+            foreach (var model in models)
+            {
+                var definition = LoadDefinition(model, 0);
+                if (definition is null) continue;
+                foreach (var element in definition.Elements)
+                foreach (var face in element.Faces) Add(face.Texture, definition);
+
+                // Runtime-only models may still publish a representative particle texture.
+                if (definition.Textures.ContainsKey("particle")) Add("#particle", definition);
+                if (definition.Elements.Count == 0)
+                    foreach (var texture in definition.Textures.Values) Add(texture, definition);
+            }
         }
         catch (Exception ex)
         {
@@ -117,20 +118,22 @@ public sealed class BlockModelLoader
         var array = result.ToArray();
         _texturesOfStates[name] = array;
         return array;
+
+        void Add(string reference, ModelDefinition definition)
+        {
+            if (ResolveTextureReference(reference, definition.Textures) is { } texture && seen.Add(texture)) result.Add(texture);
+        }
     }
 
     #region 方块状态 → 模型
 
     private BlockModel? Build(string name, string? properties)
     {
-        var id = StripNamespace(name);
-        if (id.Length == 0) return null;
+        if (name.Length == 0) return null;
 
-        var blockState = _assets.GetBlockState(id);
-        if (blockState is not { } root) return null;
-
-        var props = ParseProperties(properties);
-        var applications = EnumerateApplications(root, props);
+        var blockState = _assets.GetBlockState(name);
+        List<ModelApplication> applications = blockState is { } root ? EnumerateApplications(root, ParseProperties(properties)) :
+            [new ModelApplication(DefaultModel(name), 0, 0)];
         if (applications.Count == 0) return null;
 
         var quads = new List<BlockFaceQuad>();
@@ -152,7 +155,7 @@ public sealed class BlockModelLoader
             }
         }
 
-        if (elementCount == 0) return null;
+        if (quads.Count == 0) return null;
 
         var result = new BlockModel();
         if (cubeCandidate && applications.Count == 1 && quads.Count == 6 &&
@@ -169,6 +172,12 @@ public sealed class BlockModelLoader
         result.Quads.AddRange(quads);
         result.IsFullCube = elementCount == 1 && quads.Count == 6 && IsFullCubeGeometry(quads);
         return result;
+    }
+
+    private static string DefaultModel(string name)
+    {
+        var (scope, path) = SchematicAssets.SplitId(name);
+        return SchematicAssets.WithNamespace(scope, "block/" + path);
     }
 
     private bool TryGetCubeTextures(string modelPath, out string top, out string bottom, out string side)
@@ -390,6 +399,7 @@ public sealed class BlockModelLoader
     {
         if (depth > 12) return null;
         var key = SchematicAssets.NormalizeModelPath(path);
+        if (key.Length == 0) return null;
         if (_definitions.TryGetValue(key, out var cached)) return cached;
         _definitions[key] = null; // 防止父子循环
 
@@ -649,19 +659,11 @@ public sealed class BlockModelLoader
             value = next;
         }
 
-        return string.IsNullOrEmpty(value) ? null : SchematicAssets.NormalizeTexturePath(value);
+        string texture = SchematicAssets.NormalizeTexturePath(value);
+        return texture.Length == 0 ? null : texture;
     }
 
     #endregion
-
-    private static string StripNamespace(string name)
-    {
-        var value = name.Trim();
-        if (value.StartsWith("minecraft:", StringComparison.OrdinalIgnoreCase)) value = value[10..];
-        var cut = value.IndexOfAny(['[', '{']);
-        if (cut >= 0) value = value[..cut];
-        return value.ToLowerInvariant();
-    }
 
     private static Dictionary<string, string> ParseProperties(string? properties)
     {
